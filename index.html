@@ -6,7 +6,7 @@
 
 <title>Core Seven Café</title>
 
-<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.googl eapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 
 <style>
@@ -374,6 +374,83 @@ background:#c58a5c;
 border-radius:10px;
 }
 
+.eye-controls{
+position:fixed;
+right:18px;
+top:18px;
+z-index:2000;
+display:flex;
+align-items:center;
+gap:10px;
+max-width:calc(100vw - 36px);
+padding:12px 14px;
+border-radius:16px;
+background:rgba(35,25,25,0.94);
+color:white;
+box-shadow:0 8px 24px rgba(0,0,0,0.24);
+font-size:13px;
+}
+
+.eye-controls button{
+border:0;
+border-radius:9px;
+padding:9px 12px;
+background:#d89b6b;
+color:white;
+font:inherit;
+font-weight:600;
+cursor:pointer;
+}
+
+.eye-controls button:disabled{
+opacity:0.6;
+cursor:wait;
+}
+
+#eyeStatus{
+max-width:220px;
+}
+
+#eyeVideo{
+display:none;
+}
+
+#eyeCursor{
+position:fixed;
+top:0;
+left:0;
+z-index:1999;
+width:24px;
+height:24px;
+border:3px solid #ff4f81;
+border-radius:50%;
+background:rgba(255,255,255,0.35);
+box-shadow:0 0 0 5px rgba(255,79,129,0.2),0 2px 8px rgba(0,0,0,0.3);
+pointer-events:none;
+transform:translate(-50%,-50%);
+display:none;
+}
+
+.eye-focused{
+outline:4px solid #ff4f81 !important;
+outline-offset:4px;
+}
+
+@media(max-width:600px){
+.eye-controls{
+left:10px;
+right:10px;
+top:10px;
+max-width:none;
+flex-wrap:wrap;
+}
+
+#eyeStatus{
+flex:1 1 100%;
+max-width:none;
+}
+}
+
 </style>
 </head>
 
@@ -507,6 +584,16 @@ Order Placed Successfully 🎉
 
 <div id="receipt"></div>
 
+<div class="eye-controls" aria-label="Eye gesture controls">
+<span id="eyeStatus" role="status" aria-live="polite">Eye control off. Enable your camera to use gaze and blinks.</span>
+<button id="eyeToggle" type="button" onclick="toggleEyeControl()">Enable Eye Control</button>
+<button id="eyeCalibrate" type="button" onclick="calibrateEyeControl()" hidden>Calibrate</button>
+</div>
+<video id="eyeVideo" autoplay muted playsinline></video>
+<div id="eyeCursor" aria-hidden="true"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
 <script>
 
 /* ENTER */
@@ -841,6 +928,235 @@ document.getElementById("status").innerText=status;
 }
 
 },1000);
+
+/* EYE GESTURE CONTROLS */
+
+const eyeStatus=document.getElementById("eyeStatus");
+const eyeToggle=document.getElementById("eyeToggle");
+const eyeCalibrate=document.getElementById("eyeCalibrate");
+const eyeVideo=document.getElementById("eyeVideo");
+const eyeCursor=document.getElementById("eyeCursor");
+let eyeCamera=null;
+let faceMesh=null;
+let eyeControlOn=false;
+let eyeCenter={x:0.5,y:0.5};
+let eyePosition={x:window.innerWidth/2,y:window.innerHeight/2};
+let lastEyePosition=null;
+let focusedEyeTarget=null;
+let closedEyesAt=null;
+let lastBlinkAt=0;
+let blinkCount=0;
+let blinkResetTimer=null;
+let lastEdgeScrollAt=0;
+let latestEyeGaze=null;
+
+function eyePoint(landmarks,index){
+return landmarks[index];
+}
+
+function averageEyeRatio(landmarks,irisStart,leftCorner,rightCorner,upperLeft,lowerLeft,upperRight,lowerRight){
+const iris=landmarks.slice(irisStart,irisStart+5);
+const irisX=iris.reduce((sum,point)=>sum+point.x,0)/iris.length;
+const irisY=iris.reduce((sum,point)=>sum+point.y,0)/iris.length;
+const first=eyePoint(landmarks,leftCorner);
+const second=eyePoint(landmarks,rightCorner);
+const upperA=eyePoint(landmarks,upperLeft);
+const lowerA=eyePoint(landmarks,lowerLeft);
+const upperB=eyePoint(landmarks,upperRight);
+const lowerB=eyePoint(landmarks,lowerRight);
+const minX=Math.min(first.x,second.x);
+const width=Math.abs(second.x-first.x);
+const topY=(upperA.y+upperB.y)/2;
+const bottomY=(lowerA.y+lowerB.y)/2;
+return {
+x:(irisX-minX)/width,
+y:(irisY-topY)/Math.abs(bottomY-topY)
+};
+}
+
+function getEyeGaze(landmarks){
+const left=averageEyeRatio(landmarks,468,33,133,159,145,158,153);
+const right=averageEyeRatio(landmarks,473,362,263,386,374,385,380);
+return {
+x:(left.x+right.x)/2,
+y:(left.y+right.y)/2
+};
+}
+
+function onFaceResults(results){
+if(!eyeControlOn) return;
+if(!results.multiFaceLandmarks || !results.multiFaceLandmarks.length){
+eyeStatus.textContent="Face not detected. Face the camera in good lighting.";
+return;
+}
+
+const landmarks=results.multiFaceLandmarks[0];
+const gaze=getEyeGaze(landmarks);
+if(!Number.isFinite(gaze.x) || !Number.isFinite(gaze.y)) return;
+latestEyeGaze=gaze;
+
+const targetX=Math.max(0,Math.min(window.innerWidth,(0.5+(eyeCenter.x-gaze.x)*2.5)*window.innerWidth));
+const targetY=Math.max(0,Math.min(window.innerHeight,(0.5+(gaze.y-eyeCenter.y)*2.8)*window.innerHeight));
+eyePosition.x=lastEyePosition ? lastEyePosition.x*0.72+targetX*0.28 : targetX;
+eyePosition.y=lastEyePosition ? lastEyePosition.y*0.72+targetY*0.28 : targetY;
+lastEyePosition={x:eyePosition.x,y:eyePosition.y};
+eyeCursor.style.left=eyePosition.x+"px";
+eyeCursor.style.top=eyePosition.y+"px";
+
+updateEyeTarget();
+updateEyeScroll();
+detectDoubleBlink(landmarks);
+}
+
+function updateEyeTarget(){
+const element=document.elementFromPoint(eyePosition.x,eyePosition.y);
+const target=element && element.closest("button,a,[onclick],input,select,textarea,[tabindex]:not([tabindex='-1'])");
+const controlPanel=document.querySelector(".eye-controls");
+const nextTarget=target && !controlPanel.contains(target) ? target : null;
+if(nextTarget===focusedEyeTarget) return;
+if(focusedEyeTarget) focusedEyeTarget.classList.remove("eye-focused");
+focusedEyeTarget=nextTarget;
+if(focusedEyeTarget) focusedEyeTarget.classList.add("eye-focused");
+}
+
+function updateEyeScroll(){
+const now=Date.now();
+if(now-lastEdgeScrollAt<110) return;
+if(eyePosition.y<55){
+window.scrollBy(0,-24);
+lastEdgeScrollAt=now;
+}else if(eyePosition.y>window.innerHeight-55){
+window.scrollBy(0,24);
+lastEdgeScrollAt=now;
+}
+}
+
+function detectDoubleBlink(landmarks){
+const left=eyeAspectRatio(landmarks,33,133,159,145,158,153);
+const right=eyeAspectRatio(landmarks,362,263,386,374,385,380);
+const eyesClosed=(left+right)/2<0.17;
+const now=Date.now();
+
+if(eyesClosed && closedEyesAt===null){
+closedEyesAt=now;
+return;
+}
+if(eyesClosed || closedEyesAt===null) return;
+
+const blinkDuration=now-closedEyesAt;
+closedEyesAt=null;
+if(blinkDuration<60 || blinkDuration>450) return;
+
+if(now-lastBlinkAt<700){
+blinkCount++;
+}else{
+blinkCount=1;
+}
+lastBlinkAt=now;
+eyeStatus.textContent=blinkCount===1 ? "Blink once more to select the focused option." : "Double blink detected.";
+if(blinkResetTimer) clearTimeout(blinkResetTimer);
+blinkResetTimer=setTimeout(()=>{
+blinkCount=0;
+if(eyeControlOn) eyeStatus.textContent="Look at an option, then blink twice to select it.";
+},750);
+
+if(blinkCount>=2){
+blinkCount=0;
+if(blinkResetTimer) clearTimeout(blinkResetTimer);
+if(focusedEyeTarget && document.contains(focusedEyeTarget)){
+focusedEyeTarget.click();
+eyeStatus.textContent="Selected. Look at another option or toward the screen edge to scroll.";
+}else{
+eyeStatus.textContent="No option focused. Look directly at an option and blink twice.";
+}
+}
+}
+
+function eyeAspectRatio(landmarks,leftCorner,rightCorner,upperA,lowerA,upperB,lowerB){
+const horizontal=Math.hypot(
+landmarks[leftCorner].x-landmarks[rightCorner].x,
+landmarks[leftCorner].y-landmarks[rightCorner].y
+);
+const verticalA=Math.hypot(
+landmarks[upperA].x-landmarks[lowerA].x,
+landmarks[upperA].y-landmarks[lowerA].y
+);
+const verticalB=Math.hypot(
+landmarks[upperB].x-landmarks[lowerB].x,
+landmarks[upperB].y-landmarks[lowerB].y
+);
+return (verticalA+verticalB)/(2*horizontal);
+}
+
+async function toggleEyeControl(){
+if(eyeControlOn){
+eyeControlOn=false;
+if(eyeCamera) eyeCamera.stop();
+if(eyeVideo.srcObject){
+eyeVideo.srcObject.getTracks().forEach(track=>track.stop());
+eyeVideo.srcObject=null;
+}
+eyeCursor.style.display="none";
+if(focusedEyeTarget) focusedEyeTarget.classList.remove("eye-focused");
+focusedEyeTarget=null;
+eyeToggle.textContent="Enable Eye Control";
+eyeCalibrate.hidden=true;
+eyeStatus.textContent="Eye control off.";
+return;
+}
+
+if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+eyeStatus.textContent="Camera access is unavailable. Open this site on localhost or HTTPS.";
+return;
+}
+
+eyeToggle.disabled=true;
+eyeStatus.textContent="Requesting camera access...";
+try{
+const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user"},audio:false});
+eyeVideo.srcObject=stream;
+if(!faceMesh){
+if(typeof FaceMesh==="undefined") throw new Error("Face tracking library did not load.");
+faceMesh=new FaceMesh({
+locateFile:file=>"https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/"+file
+});
+faceMesh.setOptions({
+maxNumFaces:1,
+refineLandmarks:true,
+minDetectionConfidence:0.55,
+minTrackingConfidence:0.55
+});
+faceMesh.onResults(onFaceResults);
+}
+eyeCamera=new Camera(eyeVideo,{
+onFrame:async()=>await faceMesh.send({image:eyeVideo}),
+width:640,
+height:480
+});
+await eyeCamera.start();
+eyeControlOn=true;
+eyeCursor.style.display="block";
+eyeToggle.textContent="Disable Eye Control";
+eyeCalibrate.hidden=false;
+eyeStatus.textContent="Look at the center of the screen and press Calibrate.";
+}catch(error){
+if(eyeVideo.srcObject){
+eyeVideo.srcObject.getTracks().forEach(track=>track.stop());
+eyeVideo.srcObject=null;
+}
+eyeStatus.textContent=error.name==="NotAllowedError"
+?"Camera permission was denied. Allow camera access and try again."
+:"Unable to start eye control: "+error.message;
+}finally{
+eyeToggle.disabled=false;
+}
+}
+
+function calibrateEyeControl(){
+if(!eyeControlOn || !latestEyeGaze) return;
+eyeCenter={...latestEyeGaze};
+eyeStatus.textContent="Center calibrated. Look at an option and blink twice to select it.";
+}
 
 </script>
 
